@@ -79,7 +79,14 @@ class SettingIndexTest {
     private static ConfigGroup group(String name, String path, String... lines) throws ConfigParseException {
         ConfigGroup group = new ConfigGroup(name);
         group.getFiles()
-            .add(new ConfigFile(Paths.get(path), path, ForgeConfigParser.parse(Arrays.asList(lines))));
+            .add(
+                new ConfigFile(
+                    Paths.get(path),
+                    path,
+                    ForgeConfigParser.parse(Arrays.asList(lines)),
+                    Arrays.asList(lines),
+                    "\n",
+                    true));
         return group;
     }
 

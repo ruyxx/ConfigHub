@@ -1,7 +1,6 @@
 package io.github.ruyxx.confighub.config;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -65,9 +64,7 @@ public final class ConfigLoader {
                 }
                 String relativePath = relativize(configDir, file);
                 try {
-                    // Forge reads and writes configs as UTF-8.
-                    List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
-                    files.add(new ConfigFile(file, relativePath, ForgeConfigParser.parse(lines)));
+                    files.add(ConfigFile.read(file, relativePath));
                 } catch (ConfigParseException e) {
                     skipped.put(relativePath, e.getMessage());
                 } catch (IOException e) {

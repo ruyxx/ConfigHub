@@ -70,7 +70,14 @@ class ConfigGrouperTest {
 
     private static List<ConfigFile> files(String... relativePaths) {
         return Arrays.stream(relativePaths)
-            .map(path -> new ConfigFile(Paths.get(path), path, Collections.emptyList()))
+            .map(
+                path -> new ConfigFile(
+                    Paths.get(path),
+                    path,
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    "\n",
+                    true))
             .collect(Collectors.toList());
     }
 
