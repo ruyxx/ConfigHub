@@ -1,0 +1,5 @@
+key.categories.confighub=ConfigHub
+key.confighub.open=Open ConfigHub
+
+confighub.gui.title=ConfigHub
+confighub.gui.close_hint=Press ESC or the open key to close
