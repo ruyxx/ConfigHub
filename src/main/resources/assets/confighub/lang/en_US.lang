@@ -18,6 +18,7 @@ confighub.gui.list_more=... and %d more
 confighub.gui.footer_hint=Click a value to change it. Nothing is written until you press Save.
 confighub.gui.unsaved=%d unsaved changes
 confighub.gui.saved=Saved %d files (backups in confighub-backups). Restart the game to apply the changes.
+confighub.gui.saved_live=Saved %d files. Applied without a restart: %s. Other changes apply after restarting the game.
 confighub.gui.save_failed=%d files could not be saved, e.g. %s
 confighub.gui.confirm_close=You have unsaved changes. Press ESC again to close without saving.
 confighub.gui.saved_value=Saved value: %s

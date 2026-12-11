@@ -673,13 +673,13 @@ public class ConfigHubScreen extends GuiScreen {
         }
 
         Path backups = new File(mc.mcDataDir, "confighub-backups").toPath();
-        int saved = 0;
+        List<ConfigFile> savedFiles = new ArrayList<>();
         List<String> failures = new ArrayList<>();
         for (Map.Entry<ConfigFile, List<ConfigEdit>> fileEdits : editsByFile.entrySet()) {
             ConfigFile file = fileEdits.getKey();
             try {
                 ConfigWriter.save(file, fileEdits.getValue(), backups);
-                saved++;
+                savedFiles.add(file);
                 ConfigHub.LOG.info(
                     "Saved {} change(s) to {}",
                     fileEdits.getValue()
@@ -691,6 +691,27 @@ public class ConfigHubScreen extends GuiScreen {
                 failures.add(file.getRelativePath() + ": " + e.getMessage());
             }
         }
+
+        // Before load(): a mod told about the change may save its config again, and the files must be read after that.
+        Map<String, List<LiveApply.Change>> changesByMod = new LinkedHashMap<>();
+        for (Pending change : pending.values()) {
+            if (savedFiles.contains(change.entry.getFile())) {
+                ConfigProperty property = change.entry.getProperty();
+                changesByMod.computeIfAbsent(
+                    change.entry.getGroup()
+                        .getDisplayName(),
+                    name -> new ArrayList<>())
+                    .add(
+                        new LiveApply.Change(
+                            change.entry.getCategoryPath(),
+                            property.getName(),
+                            property.isList(),
+                            originalValues(property),
+                            change.edit.getValues()));
+            }
+        }
+        List<String> appliedMods = new ArrayList<>();
+        changesByMod.forEach((mod, changes) -> appliedMods.addAll(LiveApply.apply(mod, changes, this)));
         pending.clear();
 
         String selectedName = selectedGroup == null ? null : selectedGroup.getDisplayName();
@@ -710,7 +731,8 @@ public class ConfigHubScreen extends GuiScreen {
         settingList.setScroll(settingScroll);
 
         if (failures.isEmpty()) {
-            message = I18n.format("confighub.gui.saved", saved);
+            message = appliedMods.isEmpty() ? I18n.format("confighub.gui.saved", savedFiles.size())
+                : I18n.format("confighub.gui.saved_live", savedFiles.size(), String.join(", ", appliedMods));
             messageColor = Theme.SUCCESS;
         } else {
             message = I18n.format("confighub.gui.save_failed", failures.size(), failures.get(0));
