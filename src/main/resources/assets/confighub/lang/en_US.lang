@@ -2,9 +2,11 @@ key.categories.confighub=ConfigHub
 key.confighub.open=Open ConfigHub
 
 confighub.gui.title=ConfigHub
-confighub.gui.loaded=Loaded %d config files (%d skipped: not in Forge's format)
+confighub.gui.loaded=%d mods, %d config files
 confighub.gui.load_failed=Could not read the config folder: %s
-confighub.gui.search_hint=Search files...
-confighub.gui.select_file=Select a config file on the left
+confighub.gui.search_hint=Search mods...
+confighub.gui.no_mods=No mods found
+confighub.gui.select_mod=Select a mod on the left
+confighub.gui.mod_summary=%d settings in %d files
 confighub.gui.list_size=[%d values]
 confighub.gui.list_more=... and %d more

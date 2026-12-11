@@ -1,23 +1,26 @@
 package io.github.ruyxx.confighub.gui;
 
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.ScaledResolution;
 
 import org.lwjgl.opengl.GL11;
 
 /**
- * A vertical list of equally tall rows inside a rectangle, scrolled with the mouse wheel. Rows outside the rectangle
- * are cut off with an OpenGL scissor test. Subclasses only say how many rows there are and how to draw one.
+ * A vertical list of equally tall rows inside a rectangle. It scrolls with the mouse wheel or by dragging the
+ * scrollbar, and rows outside the rectangle are cut off with an OpenGL scissor test. Subclasses only say how many
+ * rows there are and how to draw one.
  *
  * <p>
  * Written for ConfigHub instead of using FML's GuiScrollingList: that class reads the mouse wheel by draining
  * Mouse.next() inside its draw method, so two lists on one screen would steal each other's events, and it paints its
- * background across the whole screen width. Here the screen passes wheel events to the list under the mouse.
+ * background across the whole screen width. Here the screen passes mouse events to the list.
  */
 public abstract class ScrollList {
 
     private static final int SCROLLBAR_WIDTH = 3;
+    /** Clicks this close to the right edge hit the scrollbar; wider than the bar so it is easy to grab. */
+    private static final int SCROLLBAR_HIT_WIDTH = 8;
+    private static final int MIN_THUMB_HEIGHT = 16;
     private static final int ROWS_PER_WHEEL_STEP = 3;
 
     private final int rowHeight;
@@ -27,6 +30,10 @@ public abstract class ScrollList {
     private int height;
     /** How many pixels the content is scrolled down. */
     private int scroll;
+
+    private boolean dragging;
+    /** While dragging: distance from the top of the thumb to the point where it was grabbed. */
+    private int dragOffset;
 
     protected ScrollList(int rowHeight) {
         this.rowHeight = rowHeight;
@@ -54,25 +61,27 @@ public abstract class ScrollList {
 
     public void draw(int mouseX, int mouseY) {
         clampScroll();
-        Gui.drawRect(left, top, left + width, top + height, 0x80000000);
-
-        int hovered = getRowAt(mouseX, mouseY);
-        int rowWidth = width - SCROLLBAR_WIDTH - 2;
+        int hovered = dragging ? -1 : getRowAt(mouseX, mouseY);
+        int rowWidth = width - SCROLLBAR_HIT_WIDTH;
         int first = scroll / rowHeight;
         int last = Math.min(getRowCount() - 1, (scroll + height) / rowHeight);
 
         enableScissor();
         for (int i = first; i <= last; i++) {
-            drawRow(i, left + 2, top + i * rowHeight - scroll, rowWidth, i == hovered);
+            drawRow(i, left, top + i * rowHeight - scroll, rowWidth, i == hovered);
         }
         GL11.glDisable(GL11.GL_SCISSOR_TEST);
 
-        int contentHeight = getRowCount() * rowHeight;
-        if (contentHeight > height) {
-            int barHeight = Math.max(10, height * height / contentHeight);
-            int barTop = top + scroll * (height - barHeight) / (contentHeight - height);
-            int barLeft = left + width - SCROLLBAR_WIDTH;
-            Gui.drawRect(barLeft, barTop, barLeft + SCROLLBAR_WIDTH, barTop + barHeight, 0xFF909090);
+        if (hasScrollbar()) {
+            boolean active = dragging || isOnScrollbar(mouseX, mouseY);
+            int barLeft = left + width - SCROLLBAR_WIDTH - 2;
+            int thumbTop = getThumbTop();
+            Theme.roundedRect(
+                barLeft,
+                thumbTop,
+                barLeft + SCROLLBAR_WIDTH,
+                thumbTop + getThumbHeight(),
+                active ? Theme.SCROLLBAR_ACTIVE : Theme.SCROLLBAR);
         }
     }
 
@@ -81,11 +90,34 @@ public abstract class ScrollList {
         if (!contains(mouseX, mouseY)) {
             return false;
         }
+        if (isOnScrollbar(mouseX, mouseY)) {
+            int thumbTop = getThumbTop();
+            if (mouseY >= thumbTop && mouseY < thumbTop + getThumbHeight()) {
+                dragOffset = mouseY - thumbTop;
+            } else {
+                // A click on the track jumps there, with the thumb centred under the mouse, and keeps dragging.
+                dragOffset = getThumbHeight() / 2;
+                scrollThumbTo(mouseY - dragOffset);
+            }
+            dragging = true;
+            return true;
+        }
         int index = getRowAt(mouseX, mouseY);
         if (index >= 0) {
             onRowClicked(index);
         }
         return true;
+    }
+
+    /** Called while a mouse button is held and the mouse moves. */
+    public void mouseDragged(int mouseY) {
+        if (dragging) {
+            scrollThumbTo(mouseY - dragOffset);
+        }
+    }
+
+    public void mouseReleased() {
+        dragging = false;
     }
 
     /** @param wheel LWJGL wheel delta: positive when the wheel turns away from the user */
@@ -96,9 +128,9 @@ public abstract class ScrollList {
         }
     }
 
-    /** The row under the mouse, or -1. */
+    /** The row under the mouse, or -1. The scrollbar strip does not count as a row. */
     public int getRowAt(int mouseX, int mouseY) {
-        if (!contains(mouseX, mouseY)) {
+        if (!contains(mouseX, mouseY) || isOnScrollbar(mouseX, mouseY)) {
             return -1;
         }
         int index = (mouseY - top + scroll) / rowHeight;
@@ -109,9 +141,40 @@ public abstract class ScrollList {
         return mouseX >= left && mouseX < left + width && mouseY >= top && mouseY < top + height;
     }
 
+    private boolean hasScrollbar() {
+        return getContentHeight() > height;
+    }
+
+    private boolean isOnScrollbar(int mouseX, int mouseY) {
+        return hasScrollbar() && contains(mouseX, mouseY) && mouseX >= left + width - SCROLLBAR_HIT_WIDTH;
+    }
+
+    private int getContentHeight() {
+        return getRowCount() * rowHeight;
+    }
+
+    /** The thumb is as much shorter than the track as the visible area is shorter than the content. */
+    private int getThumbHeight() {
+        return Math.max(MIN_THUMB_HEIGHT, height * height / getContentHeight());
+    }
+
+    private int getThumbTop() {
+        return top + scroll * (height - getThumbHeight()) / getMaxScroll();
+    }
+
+    /** Converts a thumb position back into a scroll position; the inverse of {@link #getThumbTop()}. */
+    private void scrollThumbTo(int thumbTop) {
+        int track = height - getThumbHeight();
+        scroll = track <= 0 ? 0 : (thumbTop - top) * getMaxScroll() / track;
+        clampScroll();
+    }
+
+    private int getMaxScroll() {
+        return Math.max(0, getContentHeight() - height);
+    }
+
     private void clampScroll() {
-        int maxScroll = Math.max(0, getRowCount() * rowHeight - height);
-        scroll = Math.max(0, Math.min(scroll, maxScroll));
+        scroll = Math.max(0, Math.min(scroll, getMaxScroll()));
     }
 
     /**
