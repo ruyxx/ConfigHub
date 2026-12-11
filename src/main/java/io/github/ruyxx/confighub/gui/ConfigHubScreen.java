@@ -20,17 +20,20 @@ import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.common.ModContainer;
 import io.github.ruyxx.confighub.ClientProxy;
 import io.github.ruyxx.confighub.ConfigHub;
-import io.github.ruyxx.confighub.config.ConfigCategory;
 import io.github.ruyxx.confighub.config.ConfigFile;
 import io.github.ruyxx.confighub.config.ConfigGroup;
 import io.github.ruyxx.confighub.config.ConfigGrouper;
 import io.github.ruyxx.confighub.config.ConfigLoader;
 import io.github.ruyxx.confighub.config.ConfigProperty;
 import io.github.ruyxx.confighub.config.PropertyType;
+import io.github.ruyxx.confighub.config.SettingIndex;
 
 /**
- * The main ConfigHub window: mods with a search box in the sidebar, the selected mod's settings on the right,
- * grouped by file and category. Read-only for now.
+ * The main ConfigHub window: mods with a search box in the sidebar, settings on the right.
+ *
+ * <p>
+ * Without a search the right side shows the selected mod's settings. While searching it shows every matching setting
+ * of every mod; clicking a mod narrows the results to that mod, and clicking it again goes back. Read-only for now.
  */
 public class ConfigHubScreen extends GuiScreen {
 
@@ -43,18 +46,28 @@ public class ConfigHubScreen extends GuiScreen {
     private static final int MAX_TOOLTIP_LIST_VALUES = 15;
     private static final int TOGGLE_WIDTH = 18;
     private static final int TOGGLE_HEIGHT = 10;
+    /** A one-letter search matches almost all 66,000 settings; showing the first ones is enough to keep typing. */
+    private static final int MAX_SEARCH_RESULTS = 1000;
 
     /** Every mod with at least one parsed config file, or an empty list if the config folder could not be read. */
     private final List<ConfigGroup> allGroups;
+    private final SettingIndex index;
     /** Shown in the header: the scan summary, or an error. */
     private final String status;
 
+    /** The trimmed search text; empty when not searching. */
+    private String query = "";
+    /** Settings matching {@link #query}, in index order. */
+    private List<SettingIndex.Entry> matches = Collections.emptyList();
+    private final Map<ConfigGroup, Integer> matchCountByGroup = new HashMap<>();
+
     /** {@link #allGroups} filtered by the search box. */
     private final List<ConfigGroup> visibleGroups = new ArrayList<>();
-    /** The selected mod's files, categories and settings, flattened into the rows of the right-hand list. */
-    private final List<SettingRow> settingRows = new ArrayList<>();
     private ConfigGroup selectedGroup;
-    private int selectedSettingCount;
+    /** What the right-hand list currently shows, flattened into rows. Rebuilt by {@link #rebuildRows()}. */
+    private final List<SettingRow> settingRows = new ArrayList<>();
+    private String contentTitle = "";
+    private String contentSummary = "";
 
     // Layout, recomputed in initGui() on every resize.
     private int windowLeft;
@@ -82,15 +95,27 @@ public class ConfigHubScreen extends GuiScreen {
                 Theme.roundedRect(left, top + 1, right, top + MOD_ROW_HEIGHT - 1, Theme.HOVER);
             }
 
+            // While searching the badge counts matching settings; otherwise it counts files when there are several.
             int textTop = top + (MOD_ROW_HEIGHT - 8) / 2;
             int nameRight = right - 6;
-            int fileCount = group.getFiles()
-                .size();
-            if (fileCount > 1) {
-                String count = String.valueOf(fileCount);
-                int countWidth = fontRendererObj.getStringWidth(count);
-                fontRendererObj.drawString(count, right - 6 - countWidth, textTop, Theme.TEXT_MUTED);
-                nameRight -= countWidth + 6;
+            String badge = null;
+            int badgeColor = Theme.TEXT_MUTED;
+            if (!query.isEmpty()) {
+                Integer count = matchCountByGroup.get(group);
+                if (count != null) {
+                    badge = String.valueOf(count);
+                    badgeColor = Theme.ACCENT;
+                }
+            } else if (group.getFiles()
+                .size() > 1) {
+                    badge = String.valueOf(
+                        group.getFiles()
+                            .size());
+                }
+            if (badge != null) {
+                int badgeWidth = fontRendererObj.getStringWidth(badge);
+                fontRendererObj.drawString(badge, right - 6 - badgeWidth, textTop, badgeColor);
+                nameRight -= badgeWidth + 6;
             }
             String name = fontRendererObj.trimStringToWidth(group.getDisplayName(), nameRight - left - 8);
             fontRendererObj.drawString(name, left + 8, textTop, group == selectedGroup ? Theme.TEXT : Theme.TEXT_DIM);
@@ -98,7 +123,9 @@ public class ConfigHubScreen extends GuiScreen {
 
         @Override
         protected void onRowClicked(int index) {
-            selectGroup(visibleGroups.get(index));
+            ConfigGroup group = visibleGroups.get(index);
+            // While searching, clicking the selected mod again goes back to the results of all mods.
+            selectGroup(group == selectedGroup && !query.isEmpty() ? null : group);
         }
     };
     private final ScrollList settingList = new ScrollList(SETTING_ROW_HEIGHT) {
@@ -114,32 +141,57 @@ public class ConfigHubScreen extends GuiScreen {
             int right = left + width;
             int textTop = top + (SETTING_ROW_HEIGHT - 8) / 2;
 
-            if (row.kind == RowKind.FILE) {
-                fontRendererObj.drawString(
-                    fontRendererObj.trimStringToWidth(row.text, width),
-                    left,
-                    textTop + 2,
-                    Theme.TEXT_MUTED);
-                return;
+            switch (row.kind) {
+                case MOD:
+                    if (hovered) {
+                        Theme.roundedRect(left, top, right, top + SETTING_ROW_HEIGHT, Theme.HOVER);
+                    }
+                    fontRendererObj.drawString(
+                        fontRendererObj.trimStringToWidth(EnumChatFormatting.BOLD + row.text, width - 4),
+                        left + 2,
+                        textTop,
+                        Theme.ACCENT);
+                    return;
+                case FILE:
+                    fontRendererObj.drawString(
+                        fontRendererObj.trimStringToWidth(row.text, width),
+                        left,
+                        textTop + 2,
+                        Theme.TEXT_MUTED);
+                    return;
+                case CATEGORY:
+                    fontRendererObj.drawString(
+                        fontRendererObj.trimStringToWidth(EnumChatFormatting.BOLD + row.text, width),
+                        left,
+                        textTop,
+                        Theme.CATEGORY);
+                    Theme.rect(left, top + SETTING_ROW_HEIGHT - 2, right, top + SETTING_ROW_HEIGHT - 1, Theme.BORDER);
+                    return;
+                case NOTE:
+                    fontRendererObj.drawString(
+                        fontRendererObj.trimStringToWidth(row.text, width),
+                        left,
+                        textTop,
+                        Theme.TEXT_MUTED);
+                    return;
+                default:
+                    if (hovered) {
+                        Theme.roundedRect(left, top, right, top + SETTING_ROW_HEIGHT, Theme.HOVER);
+                    }
+                    // Name on the left, value on the right; the name may use up to 60% of the row.
+                    int nameWidth = width * 3 / 5;
+                    String name = fontRendererObj.trimStringToWidth(row.property.getName(), nameWidth - 10);
+                    fontRendererObj.drawString(name, left + 6, textTop, Theme.TEXT);
+                    drawValue(row.property, right - 4, top, width - nameWidth - 8);
             }
-            if (row.kind == RowKind.CATEGORY) {
-                fontRendererObj.drawString(
-                    fontRendererObj.trimStringToWidth(EnumChatFormatting.BOLD + row.text, width),
-                    left,
-                    textTop,
-                    Theme.CATEGORY);
-                Theme.rect(left, top + SETTING_ROW_HEIGHT - 2, right, top + SETTING_ROW_HEIGHT - 1, Theme.BORDER);
-                return;
-            }
+        }
 
-            if (hovered) {
-                Theme.roundedRect(left, top, right, top + SETTING_ROW_HEIGHT, Theme.HOVER);
+        @Override
+        protected void onRowClicked(int index) {
+            SettingRow row = settingRows.get(index);
+            if (row.kind == RowKind.MOD) {
+                selectGroup(row.group);
             }
-            // Name on the left, value on the right; the name may use up to 60% of the row.
-            int nameWidth = width * 3 / 5;
-            String name = fontRendererObj.trimStringToWidth(row.property.getName(), nameWidth - 10);
-            fontRendererObj.drawString(name, left + 6, textTop, Theme.TEXT);
-            drawValue(row.property, right - 4, top, width - nameWidth - 8);
         }
     };
 
@@ -179,8 +231,10 @@ public class ConfigHubScreen extends GuiScreen {
             text = I18n.format("confighub.gui.load_failed", e.getMessage());
         }
         allGroups = groups;
+        index = new SettingIndex(groups);
         status = text;
         visibleGroups.addAll(allGroups);
+        rebuildRows();
     }
 
     @Override
@@ -219,7 +273,7 @@ public class ConfigHubScreen extends GuiScreen {
             sidebarWidth - PADDING,
             windowBottom - modListTop - PADDING / 2);
 
-        // Leaves two text lines above the list for the selected mod's name and summary.
+        // Leaves two text lines above the list for the title and summary.
         int settingsTop = contentTop + PADDING + 26;
         settingList.setBounds(
             sidebarRight + PADDING,
@@ -283,7 +337,7 @@ public class ConfigHubScreen extends GuiScreen {
         if (searchField.getText()
             .isEmpty()) {
             fontRendererObj.drawString(
-                I18n.format("confighub.gui.search_hint"),
+                fontRendererObj.trimStringToWidth(I18n.format("confighub.gui.search_hint"), searchField.width),
                 searchField.xPosition,
                 searchField.yPosition,
                 Theme.TEXT_MUTED);
@@ -303,7 +357,7 @@ public class ConfigHubScreen extends GuiScreen {
     private void drawContentHeader() {
         int left = sidebarRight + PADDING;
         int top = windowTop + HEADER_HEIGHT + PADDING;
-        if (selectedGroup == null) {
+        if (contentTitle.isEmpty()) {
             String hint = I18n.format("confighub.gui.select_mod");
             fontRendererObj.drawString(
                 hint,
@@ -312,22 +366,14 @@ public class ConfigHubScreen extends GuiScreen {
                 Theme.TEXT_MUTED);
             return;
         }
+        int maxWidth = windowRight - left - PADDING;
         fontRendererObj.drawString(
-            fontRendererObj.trimStringToWidth(
-                EnumChatFormatting.BOLD + selectedGroup.getDisplayName(),
-                windowRight - left - PADDING),
+            fontRendererObj.trimStringToWidth(EnumChatFormatting.BOLD + contentTitle, maxWidth),
             left,
             top + 2,
             Theme.TEXT);
-        fontRendererObj.drawString(
-            I18n.format(
-                "confighub.gui.mod_summary",
-                selectedSettingCount,
-                selectedGroup.getFiles()
-                    .size()),
-            left,
-            top + 14,
-            Theme.TEXT_MUTED);
+        fontRendererObj
+            .drawString(fontRendererObj.trimStringToWidth(contentSummary, maxWidth), left, top + 14, Theme.TEXT_MUTED);
     }
 
     /** Draws a setting's value right-aligned at {@code right}: a toggle for booleans, a value box otherwise. */
@@ -425,30 +471,41 @@ public class ConfigHubScreen extends GuiScreen {
         }
     }
 
-    /** Keeps mods whose name or any of whose file paths contain the search text, ignoring case. */
+    /**
+     * Runs on every change of the search text. Mods stay in the sidebar if their name or a file path matches, or if
+     * any of their settings matches.
+     */
     private void applySearch() {
-        String query = searchField.getText()
-            .trim()
-            .toLowerCase(Locale.ROOT);
+        query = searchField.getText()
+            .trim();
+        matches = index.search(query);
+        matchCountByGroup.clear();
+        for (SettingIndex.Entry entry : matches) {
+            matchCountByGroup.merge(entry.getGroup(), 1, Integer::sum);
+        }
+
+        String lowerQuery = query.toLowerCase(Locale.ROOT);
         visibleGroups.clear();
         for (ConfigGroup group : allGroups) {
-            if (matches(group, query)) {
+            if (matchCountByGroup.containsKey(group) || nameOrPathMatches(group, lowerQuery)) {
                 visibleGroups.add(group);
             }
         }
         modList.scrollToTop();
+        selectedGroup = null;
+        rebuildRows();
     }
 
-    private static boolean matches(ConfigGroup group, String query) {
+    private static boolean nameOrPathMatches(ConfigGroup group, String lowerQuery) {
         if (group.getDisplayName()
             .toLowerCase(Locale.ROOT)
-            .contains(query)) {
+            .contains(lowerQuery)) {
             return true;
         }
         for (ConfigFile file : group.getFiles()) {
             if (file.getRelativePath()
                 .toLowerCase(Locale.ROOT)
-                .contains(query)) {
+                .contains(lowerQuery)) {
                 return true;
             }
         }
@@ -457,26 +514,93 @@ public class ConfigHubScreen extends GuiScreen {
 
     private void selectGroup(ConfigGroup group) {
         selectedGroup = group;
-        selectedSettingCount = 0;
-        settingRows.clear();
-        for (ConfigFile file : group.getFiles()) {
-            settingRows.add(new SettingRow(RowKind.FILE, file.getRelativePath(), null));
-            for (ConfigCategory category : file.getCategories()) {
-                addRows(category, category.getName());
-            }
-        }
-        settingList.scrollToTop();
+        rebuildRows();
     }
 
-    /** Adds a header row for the category, a row per setting, then the same for each subcategory. */
-    private void addRows(ConfigCategory category, String path) {
-        settingRows.add(new SettingRow(RowKind.CATEGORY, path, null));
-        for (ConfigProperty property : category.getProperties()) {
-            settingRows.add(new SettingRow(RowKind.SETTING, path, property));
-            selectedSettingCount++;
+    /** Fills the right-hand list and its header from the search text and the selected mod. */
+    private void rebuildRows() {
+        settingRows.clear();
+        settingList.scrollToTop();
+
+        if (selectedGroup != null) {
+            List<SettingIndex.Entry> all = index.entriesOf(selectedGroup);
+            List<SettingIndex.Entry> shown = all;
+            contentTitle = selectedGroup.getDisplayName();
+            contentSummary = I18n.format(
+                "confighub.gui.mod_summary",
+                all.size(),
+                selectedGroup.getFiles()
+                    .size());
+            if (!query.isEmpty()) {
+                List<SettingIndex.Entry> inMod = new ArrayList<>();
+                for (SettingIndex.Entry entry : matches) {
+                    if (entry.getGroup() == selectedGroup) {
+                        inMod.add(entry);
+                    }
+                }
+                // A mod that matched only by its name shows all of its settings.
+                if (!inMod.isEmpty()) {
+                    shown = inMod;
+                    contentSummary = I18n.format("confighub.gui.mod_matches", inMod.size());
+                }
+            }
+            addRows(shown, false);
+        } else if (!query.isEmpty()) {
+            contentTitle = I18n.format("confighub.gui.results_title");
+            contentSummary = matches.isEmpty() ? I18n.format("confighub.gui.results_none", query)
+                : I18n.format("confighub.gui.results_summary", matches.size(), matchCountByGroup.size());
+            addRows(matches.subList(0, Math.min(matches.size(), MAX_SEARCH_RESULTS)), true);
+            if (matches.size() > MAX_SEARCH_RESULTS) {
+                settingRows.add(
+                    new SettingRow(
+                        RowKind.NOTE,
+                        I18n.format("confighub.gui.results_limit", MAX_SEARCH_RESULTS, matches.size()),
+                        null,
+                        null));
+            }
+        } else {
+            contentTitle = "";
+            contentSummary = "";
         }
-        for (ConfigCategory child : category.getChildren()) {
-            addRows(child, path + " > " + child.getName());
+    }
+
+    /**
+     * Turns settings into rows, adding a header row whenever the mod (if {@code withModHeaders}), file or category
+     * changes from the previous setting.
+     */
+    private void addRows(List<SettingIndex.Entry> entries, boolean withModHeaders) {
+        ConfigGroup lastGroup = null;
+        ConfigFile lastFile = null;
+        String lastCategory = null;
+        for (SettingIndex.Entry entry : entries) {
+            if (withModHeaders && entry.getGroup() != lastGroup) {
+                settingRows.add(
+                    new SettingRow(
+                        RowKind.MOD,
+                        entry.getGroup()
+                            .getDisplayName(),
+                        null,
+                        entry.getGroup()));
+                lastFile = null;
+            }
+            if (entry.getFile() != lastFile) {
+                settingRows.add(
+                    new SettingRow(
+                        RowKind.FILE,
+                        entry.getFile()
+                            .getRelativePath(),
+                        null,
+                        null));
+                lastCategory = null;
+            }
+            if (!entry.getCategoryPath()
+                .equals(lastCategory)) {
+                settingRows.add(new SettingRow(RowKind.CATEGORY, entry.getCategoryPath(), null, null));
+            }
+            settingRows.add(new SettingRow(RowKind.SETTING, null, entry.getProperty(), null));
+            lastGroup = entry.getGroup();
+            lastFile = entry.getFile();
+            lastCategory = entry.getCategoryPath();
         }
     }
 
@@ -526,22 +650,28 @@ public class ConfigHubScreen extends GuiScreen {
     }
 
     private enum RowKind {
+        /** A mod's name above its search results; clicking it shows only that mod. */
+        MOD,
         FILE,
         CATEGORY,
-        SETTING
+        SETTING,
+        /** A plain message, e.g. that only the first results are shown. */
+        NOTE
     }
 
-    /** One row of the settings list. {@code property} is set only for {@link RowKind#SETTING}. */
+    /** One row of the settings list. {@code property} is set only for SETTING rows, {@code group} for MOD rows. */
     private static final class SettingRow {
 
         final RowKind kind;
         final String text;
         final ConfigProperty property;
+        final ConfigGroup group;
 
-        SettingRow(RowKind kind, String text, ConfigProperty property) {
+        SettingRow(RowKind kind, String text, ConfigProperty property, ConfigGroup group) {
             this.kind = kind;
             this.text = text;
             this.property = property;
+            this.group = group;
         }
     }
 }
