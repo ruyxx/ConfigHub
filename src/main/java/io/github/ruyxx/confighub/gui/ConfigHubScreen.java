@@ -1,9 +1,12 @@
 package io.github.ruyxx.confighub.gui;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -20,24 +23,31 @@ import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.common.ModContainer;
 import io.github.ruyxx.confighub.ClientProxy;
 import io.github.ruyxx.confighub.ConfigHub;
+import io.github.ruyxx.confighub.config.ConfigEdit;
 import io.github.ruyxx.confighub.config.ConfigFile;
 import io.github.ruyxx.confighub.config.ConfigGroup;
 import io.github.ruyxx.confighub.config.ConfigGrouper;
 import io.github.ruyxx.confighub.config.ConfigLoader;
 import io.github.ruyxx.confighub.config.ConfigProperty;
+import io.github.ruyxx.confighub.config.ConfigWriter;
 import io.github.ruyxx.confighub.config.PropertyType;
 import io.github.ruyxx.confighub.config.SettingIndex;
+import io.github.ruyxx.confighub.config.ValueCheck;
 
 /**
  * The main ConfigHub window: mods with a search box in the sidebar, settings on the right.
  *
  * <p>
  * Without a search the right side shows the selected mod's settings. While searching it shows every matching setting
- * of every mod; clicking a mod narrows the results to that mod, and clicking it again goes back. Read-only for now.
+ * of every mod; clicking a mod narrows the results to that mod, and clicking it again goes back.
+ *
+ * <p>
+ * Changes are collected in {@link #pending} and only written to disk when the user clicks Save.
  */
 public class ConfigHubScreen extends GuiScreen {
 
     private static final int HEADER_HEIGHT = 26;
+    private static final int FOOTER_HEIGHT = 26;
     private static final int PADDING = 8;
     private static final int SEARCH_HEIGHT = 16;
     private static final int MOD_ROW_HEIGHT = 18;
@@ -46,14 +56,16 @@ public class ConfigHubScreen extends GuiScreen {
     private static final int MAX_TOOLTIP_LIST_VALUES = 15;
     private static final int TOGGLE_WIDTH = 18;
     private static final int TOGGLE_HEIGHT = 10;
+    private static final int BUTTON_WIDTH = 60;
+    private static final int BUTTON_HEIGHT = 16;
     /** A one-letter search matches almost all 66,000 settings; showing the first ones is enough to keep typing. */
     private static final int MAX_SEARCH_RESULTS = 1000;
 
-    /** Every mod with at least one parsed config file, or an empty list if the config folder could not be read. */
-    private final List<ConfigGroup> allGroups;
-    private final SettingIndex index;
+    /** Every mod with at least one parsed config file. Replaced after each save, which re-reads all files. */
+    private List<ConfigGroup> allGroups;
+    private SettingIndex index;
     /** Shown in the header: the scan summary, or an error. */
-    private final String status;
+    private String status;
 
     /** The trimmed search text; empty when not searching. */
     private String query = "";
@@ -69,12 +81,24 @@ public class ConfigHubScreen extends GuiScreen {
     private String contentTitle = "";
     private String contentSummary = "";
 
+    /** Unsaved changes. ConfigProperty has no equals(), so the map compares by identity, which is what we want. */
+    private final Map<ConfigProperty, Pending> pending = new LinkedHashMap<>();
+    /** The setting whose value is being typed into {@link #valueField}, or null. */
+    private SettingIndex.Entry editingEntry;
+    private GuiTextField valueField;
+    /** The result of the last save, shown in the footer until the next change. */
+    private String message = "";
+    private int messageColor;
+    /** Set by the first ESC with unsaved changes; the second ESC then discards them and closes. */
+    private boolean closeArmed;
+
     // Layout, recomputed in initGui() on every resize.
     private int windowLeft;
     private int windowTop;
     private int windowRight;
     private int windowBottom;
     private int sidebarRight;
+    private int footerTop;
 
     private GuiTextField searchField;
     private final ScrollList modList = new ScrollList(MOD_ROW_HEIGHT) {
@@ -122,7 +146,7 @@ public class ConfigHubScreen extends GuiScreen {
         }
 
         @Override
-        protected void onRowClicked(int index) {
+        protected void onRowClicked(int index, int mouseX, int rowLeft, int rowWidth) {
             ConfigGroup group = visibleGroups.get(index);
             // While searching, clicking the selected mod again goes back to the results of all mods.
             selectGroup(group == selectedGroup && !query.isEmpty() ? null : group);
@@ -175,31 +199,33 @@ public class ConfigHubScreen extends GuiScreen {
                         Theme.TEXT_MUTED);
                     return;
                 default:
-                    if (hovered) {
-                        Theme.roundedRect(left, top, right, top + SETTING_ROW_HEIGHT, Theme.HOVER);
-                    }
-                    // Name on the left, value on the right; the name may use up to 60% of the row.
-                    int nameWidth = width * 3 / 5;
-                    String name = fontRendererObj.trimStringToWidth(row.property.getName(), nameWidth - 10);
-                    fontRendererObj.drawString(name, left + 6, textTop, Theme.TEXT);
-                    drawValue(row.property, right - 4, top, width - nameWidth - 8);
+                    drawSettingRow(row.entry, left, top, width, hovered);
             }
         }
 
         @Override
-        protected void onRowClicked(int index) {
+        protected void onRowClicked(int index, int mouseX, int rowLeft, int rowWidth) {
             SettingRow row = settingRows.get(index);
             if (row.kind == RowKind.MOD) {
                 selectGroup(row.group);
+            } else if (row.kind == RowKind.SETTING) {
+                settingClicked(row.entry, mouseX, rowLeft, rowWidth);
             }
         }
     };
 
     public ConfigHubScreen() {
-        // Scanned in the constructor, not in initGui(), because initGui() runs again on every window resize.
-        // shortcut: blocks the game for ~0.3 s on a full GTNH pack; move to a background thread if it grows.
+        load();
+        updateMatches();
+        rebuildRows();
+    }
+
+    /**
+     * Scans the config folder. Runs when the screen opens and after each save, because a save changes line numbers.
+     * shortcut: blocks the game for ~0.3 s on a full GTNH pack; move to a background thread if it grows.
+     */
+    private void load() {
         List<ConfigGroup> groups;
-        String text;
         try {
             ConfigLoader.Result result = ConfigLoader.loadAll(
                 Loader.instance()
@@ -211,7 +237,7 @@ public class ConfigHubScreen extends GuiScreen {
                 modsById.put(mod.getModId(), mod.getName());
             }
             groups = ConfigGrouper.group(result.getFiles(), modsById);
-            text = I18n.format(
+            status = I18n.format(
                 "confighub.gui.loaded",
                 groups.size(),
                 result.getFiles()
@@ -228,13 +254,10 @@ public class ConfigHubScreen extends GuiScreen {
         } catch (IOException e) {
             ConfigHub.LOG.error("Could not read the config folder", e);
             groups = Collections.emptyList();
-            text = I18n.format("confighub.gui.load_failed", e.getMessage());
+            status = I18n.format("confighub.gui.load_failed", e.getMessage());
         }
         allGroups = groups;
         index = new SettingIndex(groups);
-        status = text;
-        visibleGroups.addAll(allGroups);
-        rebuildRows();
     }
 
     @Override
@@ -250,10 +273,11 @@ public class ConfigHubScreen extends GuiScreen {
         int sidebarWidth = Math.max(130, Math.min(200, (windowRight - windowLeft) / 4));
         sidebarRight = windowLeft + sidebarWidth;
         int contentTop = windowTop + HEADER_HEIGHT;
+        footerTop = windowBottom - FOOTER_HEIGHT;
 
         String previousSearch = searchField == null ? "" : searchField.getText();
         int searchTop = contentTop + PADDING;
-        // The box is drawn by drawSearchBox(); the text field only draws the text and the cursor.
+        // The boxes are drawn by this screen; the text fields only draw the text and the cursor.
         searchField = new GuiTextField(
             fontRendererObj,
             windowLeft + PADDING + 6,
@@ -264,7 +288,7 @@ public class ConfigHubScreen extends GuiScreen {
         searchField.setMaxStringLength(100);
         searchField.setTextColor(Theme.TEXT);
         searchField.setText(previousSearch);
-        searchField.setFocused(true);
+        searchField.setFocused(editingEntry == null);
 
         int modListTop = searchTop + SEARCH_HEIGHT + PADDING;
         modList.setBounds(
@@ -273,13 +297,13 @@ public class ConfigHubScreen extends GuiScreen {
             sidebarWidth - PADDING,
             windowBottom - modListTop - PADDING / 2);
 
-        // Leaves two text lines above the list for the title and summary.
+        // Leaves two text lines above the list for the title and summary, and the footer below it.
         int settingsTop = contentTop + PADDING + 26;
         settingList.setBounds(
             sidebarRight + PADDING,
             settingsTop,
             windowRight - sidebarRight - PADDING * 2 + 4,
-            windowBottom - settingsTop - PADDING / 2);
+            footerTop - settingsTop);
     }
 
     @Override
@@ -289,8 +313,11 @@ public class ConfigHubScreen extends GuiScreen {
 
     @Override
     public void updateScreen() {
-        // Makes the text cursor blink.
+        // Makes the text cursors blink.
         searchField.updateCursorCounter();
+        if (valueField != null) {
+            valueField.updateCursorCounter();
+        }
     }
 
     @Override
@@ -302,6 +329,7 @@ public class ConfigHubScreen extends GuiScreen {
         modList.draw(mouseX, mouseY);
         drawContentHeader();
         settingList.draw(mouseX, mouseY);
+        drawFooter(mouseX, mouseY);
         super.drawScreen(mouseX, mouseY, partialTicks);
         // Drawn last so it is on top of everything else.
         drawTooltip(mouseX, mouseY);
@@ -314,6 +342,7 @@ public class ConfigHubScreen extends GuiScreen {
         Theme.rect(windowLeft + 1, contentTop, sidebarRight, windowBottom - 1, Theme.SIDEBAR);
         Theme.rect(windowLeft + 1, contentTop, windowRight - 1, contentTop + 1, Theme.BORDER);
         Theme.rect(sidebarRight, contentTop, sidebarRight + 1, windowBottom - 1, Theme.BORDER);
+        Theme.rect(sidebarRight + 1, footerTop, windowRight - 1, footerTop + 1, Theme.BORDER);
 
         int titleTop = windowTop + (HEADER_HEIGHT - 8) / 2;
         fontRendererObj.drawString(
@@ -362,7 +391,7 @@ public class ConfigHubScreen extends GuiScreen {
             fontRendererObj.drawString(
                 hint,
                 sidebarRight + (windowRight - sidebarRight - fontRendererObj.getStringWidth(hint)) / 2,
-                (windowTop + HEADER_HEIGHT + windowBottom) / 2 - 4,
+                (windowTop + HEADER_HEIGHT + footerTop) / 2 - 4,
                 Theme.TEXT_MUTED);
             return;
         }
@@ -376,11 +405,136 @@ public class ConfigHubScreen extends GuiScreen {
             .drawString(fontRendererObj.trimStringToWidth(contentSummary, maxWidth), left, top + 14, Theme.TEXT_MUTED);
     }
 
-    /** Draws a setting's value right-aligned at {@code right}: a toggle for booleans, a value box otherwise. */
-    private void drawValue(ConfigProperty property, int right, int rowTop, int maxWidth) {
-        if (property.getType() == PropertyType.BOOLEAN && !property.isList()) {
+    /** Message on the left; Discard and Save on the right while there are unsaved changes. */
+    private void drawFooter(int mouseX, int mouseY) {
+        int buttonTop = footerTop + (FOOTER_HEIGHT - BUTTON_HEIGHT) / 2;
+        int textRight = windowRight - PADDING;
+        if (!pending.isEmpty()) {
+            Theme.button(
+                fontRendererObj,
+                saveLeft(),
+                buttonTop,
+                saveLeft() + BUTTON_WIDTH,
+                buttonTop + BUTTON_HEIGHT,
+                I18n.format("confighub.button.save", pending.size()),
+                Theme.inside(
+                    mouseX,
+                    mouseY,
+                    saveLeft(),
+                    buttonTop,
+                    saveLeft() + BUTTON_WIDTH,
+                    buttonTop + BUTTON_HEIGHT),
+                true);
+            Theme.button(
+                fontRendererObj,
+                discardLeft(),
+                buttonTop,
+                discardLeft() + BUTTON_WIDTH,
+                buttonTop + BUTTON_HEIGHT,
+                I18n.format("confighub.button.discard"),
+                Theme.inside(
+                    mouseX,
+                    mouseY,
+                    discardLeft(),
+                    buttonTop,
+                    discardLeft() + BUTTON_WIDTH,
+                    buttonTop + BUTTON_HEIGHT),
+                false);
+            textRight = discardLeft() - PADDING;
+        }
+
+        String text;
+        int color;
+        String problem = editingEntry == null ? null
+            : ValueCheck.problem(editingEntry.getProperty(), valueField.getText());
+        if (problem != null) {
+            text = problem;
+            color = Theme.ERROR;
+        } else if (!message.isEmpty()) {
+            text = message;
+            color = messageColor;
+        } else if (!pending.isEmpty()) {
+            text = I18n.format("confighub.gui.unsaved", pending.size());
+            color = Theme.WARNING;
+        } else {
+            text = I18n.format("confighub.gui.footer_hint");
+            color = Theme.TEXT_MUTED;
+        }
+        fontRendererObj.drawString(
+            fontRendererObj.trimStringToWidth(text, textRight - sidebarRight - PADDING * 2),
+            sidebarRight + PADDING + 1,
+            footerTop + (FOOTER_HEIGHT - 8) / 2,
+            color);
+    }
+
+    private int saveLeft() {
+        return windowRight - PADDING - BUTTON_WIDTH;
+    }
+
+    private int discardLeft() {
+        return saveLeft() - 6 - BUTTON_WIDTH;
+    }
+
+    // ---- Setting rows -------------------------------------------------------------------------------------------
+
+    /**
+     * Layout of a setting row, left to right: modified marker, name, "Reset" (when available), the value widget. The
+     * value area is the right 40% of the row; {@link #settingClicked} hit-tests against the same numbers.
+     */
+    private void drawSettingRow(SettingIndex.Entry entry, int left, int top, int width, boolean hovered) {
+        ConfigProperty property = entry.getProperty();
+        int right = left + width;
+        int textTop = top + (SETTING_ROW_HEIGHT - 8) / 2;
+        if (hovered || entry == editingEntry) {
+            Theme.roundedRect(left, top, right, top + SETTING_ROW_HEIGHT, Theme.HOVER);
+        }
+        if (pending.containsKey(property)) {
+            Theme.rect(left, top + 3, left + 2, top + SETTING_ROW_HEIGHT - 3, Theme.WARNING);
+        }
+        int valueAreaLeft = valueAreaLeft(left, width);
+        String name = fontRendererObj.trimStringToWidth(property.getName(), valueAreaLeft - left - 16);
+        fontRendererObj.drawString(name, left + 6, textTop, Theme.TEXT);
+
+        if (entry == editingEntry) {
+            int boxLeft = valueAreaLeft + resetWidth();
+            boolean valid = ValueCheck.problem(property, valueField.getText()) == null;
+            Theme.roundedRect(boxLeft, top + 1, right - 4, top + SETTING_ROW_HEIGHT - 1, Theme.FIELD);
+            Theme
+                .outline(boxLeft, top + 1, right - 4, top + SETTING_ROW_HEIGHT - 1, valid ? Theme.ACCENT : Theme.ERROR);
+            valueField.xPosition = boxLeft + 4;
+            valueField.yPosition = textTop;
+            valueField.width = right - 4 - boxLeft - 8;
+            valueField.drawTextBox();
+            return;
+        }
+
+        drawValue(property, right - 4, top, right - 4 - valueAreaLeft - resetWidth());
+        if (hovered && canReset(property)) {
+            // Drawn where settingClicked() looks for a reset click.
+            fontRendererObj.drawString(I18n.format("confighub.button.reset"), valueAreaLeft, textTop, Theme.TEXT_MUTED);
+        }
+    }
+
+    private int valueAreaLeft(int rowLeft, int rowWidth) {
+        return rowLeft + rowWidth * 3 / 5;
+    }
+
+    /** Space kept free left of the value for the "Reset" label. */
+    private int resetWidth() {
+        return fontRendererObj.getStringWidth(I18n.format("confighub.button.reset")) + 8;
+    }
+
+    /**
+     * Draws a setting's current (possibly unsaved) value right-aligned at {@code right}: a toggle for booleans, a box
+     * otherwise.
+     *
+     * @return the left edge of what was drawn
+     */
+    private int drawValue(ConfigProperty property, int right, int rowTop, int maxWidth) {
+        List<String> values = currentValues(property);
+        if (isToggle(property)) {
             boolean on = "true".equalsIgnoreCase(
-                property.getValue()
+                values.get(0)
                     .trim());
             int top = rowTop + (SETTING_ROW_HEIGHT - TOGGLE_HEIGHT) / 2;
             int left = right - TOGGLE_WIDTH;
@@ -392,55 +546,255 @@ public class ConfigHubScreen extends GuiScreen {
                 knobLeft + TOGGLE_HEIGHT - 2,
                 top + TOGGLE_HEIGHT - 1,
                 Theme.TOGGLE_KNOB);
-            return;
+            return left;
         }
 
         String text;
         int color;
         if (property.isList()) {
-            text = I18n.format(
-                "confighub.gui.list_size",
-                property.getListValues()
-                    .size());
+            text = I18n.format("confighub.gui.list_size", values.size());
             color = Theme.TEXT_DIM;
         } else if (property.getType() == PropertyType.INTEGER || property.getType() == PropertyType.DOUBLE) {
-            text = property.getValue();
+            text = values.get(0);
             color = Theme.NUMBER;
         } else {
-            text = property.getValue()
-                .isEmpty() ? "\"\"" : property.getValue();
+            text = values.get(0)
+                .isEmpty() ? "\"\"" : values.get(0);
             color = Theme.STRING;
         }
         text = fontRendererObj.trimStringToWidth(text, maxWidth - 8);
         int boxLeft = right - fontRendererObj.getStringWidth(text) - 8;
         Theme.roundedRect(boxLeft, rowTop + 2, right, rowTop + SETTING_ROW_HEIGHT - 2, Theme.VALUE_BOX);
         fontRendererObj.drawString(text, boxLeft + 4, rowTop + (SETTING_ROW_HEIGHT - 8) / 2, color);
+        return boxLeft;
     }
+
+    private static boolean isToggle(ConfigProperty property) {
+        return property.getType() == PropertyType.BOOLEAN && !property.isList();
+    }
+
+    /** Clicks in the value area edit the value; clicks on the "Reset" label in front of it reset it. */
+    private void settingClicked(SettingIndex.Entry entry, int mouseX, int rowLeft, int rowWidth) {
+        ConfigProperty property = entry.getProperty();
+        int valueAreaLeft = valueAreaLeft(rowLeft, rowWidth);
+        if (mouseX < valueAreaLeft) {
+            return;
+        }
+        if (mouseX < valueAreaLeft + resetWidth()) {
+            if (canReset(property)) {
+                stage(entry, ConfigEdit.resetToDefault(property));
+            }
+            return;
+        }
+        if (isToggle(property)) {
+            boolean on = "true".equalsIgnoreCase(
+                currentValues(property).get(0)
+                    .trim());
+            stage(entry, ConfigEdit.set(property, on ? "false" : "true"));
+        } else if (property.isList()) {
+            mc.displayGuiScreen(
+                new ListEditorScreen(
+                    this,
+                    property,
+                    currentValues(property),
+                    values -> stage(entry, ConfigEdit.setList(property, values))));
+        } else {
+            startEditing(entry);
+        }
+    }
+
+    /** True if the comment names a default and the current value differs from it. */
+    private boolean canReset(ConfigProperty property) {
+        ConfigEdit reset = ConfigEdit.resetToDefault(property);
+        return reset != null && !reset.getValues()
+            .equals(currentValues(property));
+    }
+
+    // ---- Unsaved changes ----------------------------------------------------------------------------------------
+
+    /** The value shown for a setting: the unsaved one if there is one, else the one in the file. */
+    private List<String> currentValues(ConfigProperty property) {
+        Pending change = pending.get(property);
+        return change != null ? change.edit.getValues() : originalValues(property);
+    }
+
+    private static List<String> originalValues(ConfigProperty property) {
+        return property.isList() ? property.getListValues() : Collections.singletonList(property.getValue());
+    }
+
+    /** Remembers a change; a change back to the value in the file is no change at all. */
+    private void stage(SettingIndex.Entry entry, ConfigEdit edit) {
+        ConfigProperty property = entry.getProperty();
+        if (edit.getValues()
+            .equals(originalValues(property))) {
+            pending.remove(property);
+        } else {
+            pending.put(property, new Pending(entry, edit));
+        }
+        message = "";
+        closeArmed = false;
+    }
+
+    private void startEditing(SettingIndex.Entry entry) {
+        editingEntry = entry;
+        valueField = new GuiTextField(fontRendererObj, 0, 0, 100, 8);
+        valueField.setEnableBackgroundDrawing(false);
+        valueField.setMaxStringLength(1000);
+        valueField.setTextColor(Theme.TEXT);
+        valueField.setText(currentValues(entry.getProperty()).get(0));
+        valueField.setFocused(true);
+        searchField.setFocused(false);
+    }
+
+    /** Ends inline editing, keeping the typed value only if Forge would accept it. */
+    private void finishEditing(boolean keep) {
+        if (editingEntry == null) {
+            return;
+        }
+        ConfigProperty property = editingEntry.getProperty();
+        String text = valueField.getText();
+        if (keep && ValueCheck.problem(property, text) == null) {
+            stage(editingEntry, ConfigEdit.set(property, text));
+        }
+        editingEntry = null;
+        valueField = null;
+    }
+
+    /**
+     * Writes all unsaved changes, one file at a time, then re-reads every file: line numbers change when a list grows
+     * or shrinks, so the old {@link ConfigProperty} objects cannot be used for further edits.
+     */
+    private void save() {
+        finishEditing(true);
+        Map<ConfigFile, List<ConfigEdit>> editsByFile = new LinkedHashMap<>();
+        for (Pending change : pending.values()) {
+            editsByFile.computeIfAbsent(change.entry.getFile(), file -> new ArrayList<>())
+                .add(change.edit);
+        }
+
+        Path backups = new File(mc.mcDataDir, "confighub-backups").toPath();
+        int saved = 0;
+        List<String> failures = new ArrayList<>();
+        for (Map.Entry<ConfigFile, List<ConfigEdit>> fileEdits : editsByFile.entrySet()) {
+            ConfigFile file = fileEdits.getKey();
+            try {
+                ConfigWriter.save(file, fileEdits.getValue(), backups);
+                saved++;
+                ConfigHub.LOG.info(
+                    "Saved {} change(s) to {}",
+                    fileEdits.getValue()
+                        .size(),
+                    file.getRelativePath());
+            } catch (IOException | RuntimeException e) {
+                // A failed file is left untouched by ConfigWriter; keep going with the others.
+                ConfigHub.LOG.error("Could not save {}", file.getRelativePath(), e);
+                failures.add(file.getRelativePath() + ": " + e.getMessage());
+            }
+        }
+        pending.clear();
+
+        String selectedName = selectedGroup == null ? null : selectedGroup.getDisplayName();
+        int modScroll = modList.getScroll();
+        int settingScroll = settingList.getScroll();
+        load();
+        updateMatches();
+        selectedGroup = null;
+        for (ConfigGroup group : allGroups) {
+            if (group.getDisplayName()
+                .equals(selectedName)) {
+                selectedGroup = group;
+            }
+        }
+        rebuildRows();
+        modList.setScroll(modScroll);
+        settingList.setScroll(settingScroll);
+
+        if (failures.isEmpty()) {
+            message = I18n.format("confighub.gui.saved", saved);
+            messageColor = Theme.SUCCESS;
+        } else {
+            message = I18n.format("confighub.gui.save_failed", failures.size(), failures.get(0));
+            messageColor = Theme.ERROR;
+        }
+    }
+
+    private void discard() {
+        finishEditing(false);
+        pending.clear();
+        message = "";
+        closeArmed = false;
+    }
+
+    // ---- Input --------------------------------------------------------------------------------------------------
 
     @Override
     protected void keyTyped(char typedChar, int keyCode) {
+        if (editingEntry != null) {
+            if (keyCode == Keyboard.KEY_RETURN || keyCode == Keyboard.KEY_NUMPADENTER) {
+                finishEditing(true);
+            } else if (keyCode == Keyboard.KEY_ESCAPE) {
+                finishEditing(false);
+            } else {
+                valueField.textboxKeyTyped(typedChar, keyCode);
+            }
+            return;
+        }
         if (searchField.textboxKeyTyped(typedChar, keyCode)) {
             applySearch();
             return;
         }
         // While a GUI is open, keys come here instead of to KeyInputEvent, so the open key is handled again to make it
         // a toggle. A letter bound as the open key still types into the focused search box, handled above.
-        if (keyCode == ClientProxy.OPEN_KEY.getKeyCode()) {
+        if (keyCode == Keyboard.KEY_ESCAPE || keyCode == ClientProxy.OPEN_KEY.getKeyCode()) {
+            if (!pending.isEmpty() && !closeArmed) {
+                closeArmed = true;
+                message = I18n.format("confighub.gui.confirm_close");
+                messageColor = Theme.WARNING;
+                return;
+            }
             mc.displayGuiScreen(null);
-            return;
         }
-        // Closes the screen on ESC.
-        super.keyTyped(typedChar, keyCode);
     }
 
     @Override
     protected void mouseClicked(int mouseX, int mouseY, int button) {
         super.mouseClicked(mouseX, mouseY, button);
-        searchField.mouseClicked(mouseX, mouseY, button);
-        if (button == 0) {
-            modList.mouseClicked(mouseX, mouseY);
-            settingList.mouseClicked(mouseX, mouseY);
+        if (editingEntry != null) {
+            // A click inside the box moves the cursor; anywhere else ends editing first.
+            if (Theme.inside(
+                mouseX,
+                mouseY,
+                valueField.xPosition - 4,
+                valueField.yPosition - 4,
+                valueField.xPosition + valueField.width + 4,
+                valueField.yPosition + 12)) {
+                valueField.mouseClicked(mouseX, mouseY, button);
+                return;
+            }
+            finishEditing(true);
         }
+        searchField.mouseClicked(mouseX, mouseY, button);
+        if (button != 0) {
+            return;
+        }
+        int buttonTop = footerTop + (FOOTER_HEIGHT - BUTTON_HEIGHT) / 2;
+        if (!pending.isEmpty() && Theme
+            .inside(mouseX, mouseY, saveLeft(), buttonTop, saveLeft() + BUTTON_WIDTH, buttonTop + BUTTON_HEIGHT)) {
+            save();
+            return;
+        }
+        if (!pending.isEmpty() && Theme.inside(
+            mouseX,
+            mouseY,
+            discardLeft(),
+            buttonTop,
+            discardLeft() + BUTTON_WIDTH,
+            buttonTop + BUTTON_HEIGHT)) {
+            discard();
+            return;
+        }
+        modList.mouseClicked(mouseX, mouseY);
+        settingList.mouseClicked(mouseX, mouseY);
     }
 
     @Override
@@ -471,19 +825,28 @@ public class ConfigHubScreen extends GuiScreen {
         }
     }
 
-    /**
-     * Runs on every change of the search text. Mods stay in the sidebar if their name or a file path matches, or if
-     * any of their settings matches.
-     */
+    // ---- Search and selection -----------------------------------------------------------------------------------
+
+    /** Runs on every change of the search text. */
     private void applySearch() {
         query = searchField.getText()
             .trim();
+        updateMatches();
+        modList.scrollToTop();
+        selectedGroup = null;
+        rebuildRows();
+    }
+
+    /**
+     * Finds the settings matching {@link #query}. Mods stay in the sidebar if their name or a file path matches, or if
+     * any of their settings matches.
+     */
+    private void updateMatches() {
         matches = index.search(query);
         matchCountByGroup.clear();
         for (SettingIndex.Entry entry : matches) {
             matchCountByGroup.merge(entry.getGroup(), 1, Integer::sum);
         }
-
         String lowerQuery = query.toLowerCase(Locale.ROOT);
         visibleGroups.clear();
         for (ConfigGroup group : allGroups) {
@@ -491,9 +854,6 @@ public class ConfigHubScreen extends GuiScreen {
                 visibleGroups.add(group);
             }
         }
-        modList.scrollToTop();
-        selectedGroup = null;
-        rebuildRows();
     }
 
     private static boolean nameOrPathMatches(ConfigGroup group, String lowerQuery) {
@@ -597,7 +957,7 @@ public class ConfigHubScreen extends GuiScreen {
                 .equals(lastCategory)) {
                 settingRows.add(new SettingRow(RowKind.CATEGORY, entry.getCategoryPath(), null, null));
             }
-            settingRows.add(new SettingRow(RowKind.SETTING, null, entry.getProperty(), null));
+            settingRows.add(new SettingRow(RowKind.SETTING, null, entry, null));
             lastGroup = entry.getGroup();
             lastFile = entry.getFile();
             lastCategory = entry.getCategoryPath();
@@ -606,17 +966,17 @@ public class ConfigHubScreen extends GuiScreen {
 
     private void drawTooltip(int mouseX, int mouseY) {
         int index = settingList.getRowAt(mouseX, mouseY);
-        if (index < 0 || settingRows.get(index).kind != RowKind.SETTING) {
+        if (index < 0 || settingRows.get(index).kind != RowKind.SETTING || editingEntry != null) {
             return;
         }
-        ConfigProperty property = settingRows.get(index).property;
+        ConfigProperty property = settingRows.get(index).entry.getProperty();
         List<String> lines = new ArrayList<>();
         List<Integer> colors = new ArrayList<>();
         lines.add(EnumChatFormatting.BOLD + property.getName());
         colors.add(Theme.TEXT);
         if (property.isList()) {
             // Some lists have hundreds of entries; a taller tooltip would run off the screen.
-            List<String> values = property.getListValues();
+            List<String> values = currentValues(property);
             for (String value : values.subList(0, Math.min(values.size(), MAX_TOOLTIP_LIST_VALUES))) {
                 lines.add("- " + value);
                 colors.add(Theme.STRING);
@@ -632,6 +992,10 @@ public class ConfigHubScreen extends GuiScreen {
                 lines.add(line);
                 colors.add(Theme.TEXT_DIM);
             }
+        }
+        if (pending.containsKey(property) && !property.isList()) {
+            lines.add(I18n.format("confighub.gui.saved_value", property.getValue()));
+            colors.add(Theme.WARNING);
         }
 
         int tooltipWidth = 0;
@@ -659,19 +1023,31 @@ public class ConfigHubScreen extends GuiScreen {
         NOTE
     }
 
-    /** One row of the settings list. {@code property} is set only for SETTING rows, {@code group} for MOD rows. */
+    /** One row of the settings list. {@code entry} is set only for SETTING rows, {@code group} for MOD rows. */
     private static final class SettingRow {
 
         final RowKind kind;
         final String text;
-        final ConfigProperty property;
+        final SettingIndex.Entry entry;
         final ConfigGroup group;
 
-        SettingRow(RowKind kind, String text, ConfigProperty property, ConfigGroup group) {
+        SettingRow(RowKind kind, String text, SettingIndex.Entry entry, ConfigGroup group) {
             this.kind = kind;
             this.text = text;
-            this.property = property;
+            this.entry = entry;
             this.group = group;
+        }
+    }
+
+    /** An unsaved change and the setting it belongs to, which knows its file. */
+    private static final class Pending {
+
+        final SettingIndex.Entry entry;
+        final ConfigEdit edit;
+
+        Pending(SettingIndex.Entry entry, ConfigEdit edit) {
+            this.entry = entry;
+            this.edit = edit;
         }
     }
 }

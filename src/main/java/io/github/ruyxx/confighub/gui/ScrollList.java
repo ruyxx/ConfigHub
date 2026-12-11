@@ -44,7 +44,10 @@ public abstract class ScrollList {
     /** Draws one row. {@code width} already leaves room for the scrollbar. */
     protected abstract void drawRow(int index, int left, int top, int width, boolean hovered);
 
-    protected void onRowClicked(int index) {}
+    /**
+     * {@code rowLeft} and {@code rowWidth} are the ones {@link #drawRow} got, for finding what inside the row was hit.
+     */
+    protected void onRowClicked(int index, int mouseX, int rowLeft, int rowWidth) {}
 
     /** Called from GuiScreen.initGui(), which runs again whenever the window is resized. */
     public void setBounds(int left, int top, int width, int height) {
@@ -57,6 +60,15 @@ public abstract class ScrollList {
 
     public void scrollToTop() {
         scroll = 0;
+    }
+
+    public int getScroll() {
+        return scroll;
+    }
+
+    /** Restores a position from {@link #getScroll()}, e.g. after the rows were rebuilt; clamped when drawn. */
+    public void setScroll(int scroll) {
+        this.scroll = scroll;
     }
 
     public void draw(int mouseX, int mouseY) {
@@ -104,7 +116,7 @@ public abstract class ScrollList {
         }
         int index = getRowAt(mouseX, mouseY);
         if (index >= 0) {
-            onRowClicked(index);
+            onRowClicked(index, mouseX, left, width - SCROLLBAR_HIT_WIDTH);
         }
         return true;
     }

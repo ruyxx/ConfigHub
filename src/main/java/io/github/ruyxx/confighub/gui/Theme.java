@@ -1,5 +1,6 @@
 package io.github.ruyxx.confighub.gui;
 
+import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.Gui;
 
 /**
@@ -30,7 +31,30 @@ final class Theme {
     static final int SCROLLBAR = 0x40FFFFFF;
     static final int SCROLLBAR_ACTIVE = 0x90FFFFFF;
 
+    static final int ERROR = 0xFFF26B6B;
+    static final int WARNING = 0xFFF5C26B;
+    static final int SUCCESS = 0xFF3FB97A;
+    static final int BUTTON = 0xFF2C2F39;
+    static final int BUTTON_HOVER = 0xFF383C48;
+    static final int PRIMARY_HOVER = 0xFF6AA1F9;
+
     private Theme() {}
+
+    static boolean inside(int x, int y, int left, int top, int right, int bottom) {
+        return x >= left && x < right && y >= top && y < bottom;
+    }
+
+    /** A flat button; {@code primary} ones use the accent color. Clicks are hit-tested by the screen. */
+    static void button(FontRenderer font, int left, int top, int right, int bottom, String label, boolean hovered,
+        boolean primary) {
+        int color = primary ? (hovered ? PRIMARY_HOVER : ACCENT) : (hovered ? BUTTON_HOVER : BUTTON);
+        roundedRect(left, top, right, bottom, color);
+        font.drawString(
+            label,
+            (left + right - font.getStringWidth(label)) / 2,
+            (top + bottom - 8) / 2,
+            primary ? 0xFFFFFFFF : TEXT);
+    }
 
     static void rect(int left, int top, int right, int bottom, int color) {
         Gui.drawRect(left, top, right, bottom, color);

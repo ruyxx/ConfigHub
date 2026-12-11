@@ -15,3 +15,20 @@ confighub.gui.results_none=No settings match "%s"
 confighub.gui.results_limit=Showing the first %d of %d results. Type more words to narrow them down.
 confighub.gui.list_size=[%d values]
 confighub.gui.list_more=... and %d more
+confighub.gui.footer_hint=Click a value to change it. Nothing is written until you press Save.
+confighub.gui.unsaved=%d unsaved changes
+confighub.gui.saved=Saved %d files (backups in confighub-backups). Restart the game to apply the changes.
+confighub.gui.save_failed=%d files could not be saved, e.g. %s
+confighub.gui.confirm_close=You have unsaved changes. Press ESC again to close without saving.
+confighub.gui.saved_value=Saved value: %s
+
+confighub.button.save=Save (%d)
+confighub.button.discard=Discard
+confighub.button.reset=Reset
+confighub.button.done=Done
+confighub.button.cancel=Cancel
+
+confighub.list.summary=%d entries. Click an entry to change it, or its x to remove it.
+confighub.list.hint_add=Type a new entry and press Enter
+confighub.list.hint_edit=Type the new text and press Enter
+confighub.list.no_closing_bracket=An entry cannot be '>'
