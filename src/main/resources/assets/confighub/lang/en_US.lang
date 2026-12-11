@@ -2,6 +2,9 @@ key.categories.confighub=ConfigHub
 key.confighub.open=Open ConfigHub
 
 confighub.gui.title=ConfigHub
-confighub.gui.close_hint=Press ESC or the open key to close
 confighub.gui.loaded=Loaded %d config files (%d skipped: not in Forge's format)
 confighub.gui.load_failed=Could not read the config folder: %s
+confighub.gui.search_hint=Search files...
+confighub.gui.select_file=Select a config file on the left
+confighub.gui.list_size=[%d values]
+confighub.gui.list_more=... and %d more
